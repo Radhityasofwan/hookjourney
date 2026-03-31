@@ -1,0 +1,168 @@
+<?php
+
+namespace App\Http\Controllers\Student;
+
+use App\Http\Controllers\Controller;
+use App\Models\Course;
+use App\Models\Lesson;
+use App\Models\LessonProgress;
+use App\Models\Membership;
+use App\Models\Merchant;
+use App\Models\Quiz;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+
+class StudentAppController extends Controller
+{
+    private function getPackageLevelRank(?string $code): int
+    {
+        return match (strtolower($code ?? '')) {
+            'pro', 'expert' => 3,
+            'intermediate', 'middle' => 2,
+            'basic', 'starter' => 1,
+            default => 0,
+        };
+    }
+
+    private function getLessonLevelRank(?string $level): int
+    {
+        return match (strtolower($level ?? 'basic')) {
+            'pro', 'expert' => 3,
+            'intermediate' => 2,
+            default => 1,
+        };
+    }
+
+    public function home(Request $request, Merchant $merchant)
+    {
+        $user = Auth::guard('student')->user();
+        $membership = Membership::where('merchant_id', $merchant->id)
+            ->where('user_id', $user->id)
+            ->firstOrFail();
+
+        if (!$membership->hasFeature('course.access')) {
+            return view('student.app.no-access', ['merchant' => $merchant]);
+        }
+
+        $courses = Course::query()
+            ->where('merchant_id', $merchant->id)
+            ->where('status', 'published')
+            ->orderBy('sort_order')
+            ->get();
+
+        return view('student.app.home', compact('merchant', 'membership', 'courses'));
+    }
+
+    public function course(Request $request, Merchant $merchant, Course $course)
+    {
+        $user = Auth::guard('student')->user();
+        abort_if((int) $course->merchant_id !== (int) $merchant->id, 404);
+
+        $membership = Membership::where('merchant_id', $merchant->id)
+            ->where('user_id', $user->id)
+            ->with('package')
+            ->firstOrFail();
+
+        if (!$membership->hasFeature('course.access')) {
+             return redirect()->route('student.app.home', $merchant->slug)
+                ->with('error', 'Upgrade paket Anda.');
+        }
+
+        $course->load(['modules' => function ($query) {
+            $query->orderBy('sort_order', 'asc')
+                  ->with(['lessons' => function ($q) {
+                      $q->where('is_published', true)->orderBy('sort_order', 'asc');
+                  }]);
+        }]);
+
+        $progress = LessonProgress::query()
+            ->where('user_id', $user->id)
+            ->whereIn('lesson_id', $course->lessons()->pluck('lessons.id'))
+            ->get()
+            ->keyBy('lesson_id');
+
+        $userRank = $this->getPackageLevelRank($membership->package?->code);
+
+        return view('student.app.course', [
+            'merchant' => $merchant,
+            'course' => $course,
+            'membership' => $membership,
+            'progress' => $progress,
+            'userRank' => $userRank,
+        ]);
+    }
+
+    public function lesson(Request $request, Merchant $merchant, Lesson $lesson)
+    {
+        $user = Auth::guard('student')->user();
+        abort_if((int) $lesson->merchant_id !== (int) $merchant->id, 404);
+        abort_unless($lesson->is_published, 404);
+
+        $membership = Membership::where('merchant_id', $merchant->id)
+            ->where('user_id', $user->id)
+            ->with('package')
+            ->firstOrFail();
+
+        // Gating Core Access
+        if (!$membership->hasFeature('course.access')) abort(403);
+
+        $userRank = $this->getPackageLevelRank($membership->package?->code);
+        $lessonRank = $this->getLessonLevelRank($lesson->level);
+
+        if ($lessonRank > $userRank && !$lesson->is_preview) {
+            return back()->with('error', 'Materi ini terkunci untuk paket Anda.');
+        }
+
+        $lesson->load('module.course');
+
+        // Sequential Access Check
+        $prev = Lesson::query()
+            ->where('merchant_id', $merchant->id)
+            ->where('module_id', $lesson->module_id)
+            ->where('is_published', true)
+            ->where('sort_order', '<', $lesson->sort_order)
+            ->orderBy('sort_order', 'desc')
+            ->first();
+
+        if ($prev) {
+            $prevProgress = LessonProgress::query()
+                ->where('user_id', $user->id)
+                ->where('lesson_id', $prev->id)
+                ->first();
+
+            if (!$prevProgress || !$prevProgress->completed_at) {
+                return redirect()->route('student.app.course', ['merchant' => $merchant->slug, 'course' => $lesson->module->course_id])
+                    ->with('locked', 'Selesaikan materi sebelumnya dulu.');
+            }
+        }
+
+        $progress = LessonProgress::firstOrCreate(['user_id' => $user->id, 'lesson_id' => $lesson->id]);
+        
+        // [FIXED] Pengecekan fitur spesifik (Quiz & Video Streaming)
+        // Pastikan key ini sesuai dengan config/features.php
+        $canTakeQuiz = $membership->hasFeature('quiz');
+        
+        // [ADDED] Cek apakah student boleh streaming video
+        // Jika di paket diset 'inactive', logic Membership::hasFeature akan mengembalikan false.
+        $canWatchVideo = $membership->hasFeature('video.streaming');
+        
+        $quiz = Quiz::where('lesson_id', $lesson->id)->first();
+        
+        $nextLesson = Lesson::query()
+            ->where('module_id', $lesson->module_id)
+            ->where('is_published', true)
+            ->where('sort_order', '>', $lesson->sort_order)
+            ->orderBy('sort_order', 'asc')
+            ->first();
+
+        return view('student.app.lesson', compact(
+            'merchant', 
+            'lesson', 
+            'progress', 
+            'canTakeQuiz',
+            'canWatchVideo', // <-- Variabel ini sekarang tersedia di View
+            'nextLesson',
+            'quiz'
+        ));
+    }
+}

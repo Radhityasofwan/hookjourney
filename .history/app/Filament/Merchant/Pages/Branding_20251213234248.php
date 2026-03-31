@@ -1,0 +1,153 @@
+<?php
+
+namespace App\Filament\Merchant\Pages;
+
+use App\Models\Merchant;
+use App\Models\MerchantBranding;
+use App\Support\MerchantContext;
+use Filament\Forms;
+use Filament\Forms\Form;
+use Filament\Notifications\Notification;
+use Filament\Pages\Page;
+
+class Branding extends Page
+{
+    protected static ?string $navigationIcon = 'heroicon-o-paint-brush';
+    protected static ?string $navigationLabel = 'Branding';
+    protected static ?string $navigationGroup = 'Settings';
+    protected static string $view = 'filament.pages.branding';
+
+    public ?array $data = [];
+    public ?Merchant $merchant = null;
+    public ?MerchantBranding $branding = null;
+
+    public static function shouldRegisterNavigation(): bool
+    {
+        $merchantId = MerchantContext::id();
+        if (!$merchantId) return false;
+
+        $m = Merchant::find($merchantId);
+        return $m ? $m->featureEnabled('pwa_branding') : false;
+    }
+
+    public function mount(): void
+    {
+        $merchantId = MerchantContext::id();
+        abort_unless($merchantId, 403);
+
+        $this->merchant = Merchant::findOrFail($merchantId);
+
+        // lock menu jika feature OFF
+        abort_unless($this->merchant->featureEnabled('pwa_branding'), 403, 'Fitur PWA Branding nonaktif.');
+
+        $this->branding = MerchantBranding::firstOrCreate(
+            ['merchant_id' => $this->merchant->id],
+            [
+                'app_name' => $this->merchant->name . ' App',
+                'app_short_name' => substr($this->merchant->name, 0, 12),
+                'theme_color' => '#111827',
+                'background_color' => '#ffffff',
+                'updated_version' => 1,
+            ]
+        );
+
+        $this->form->fill([
+            'app_name' => $this->branding->app_name,
+            'app_short_name' => $this->branding->app_short_name,
+            'theme_color' => $this->branding->theme_color,
+            'background_color' => $this->branding->background_color,
+            'logo_path' => $this->branding->logo_path,
+            'pwa_icon_192_path' => $this->branding->pwa_icon_192_path,
+            'pwa_icon_512_path' => $this->branding->pwa_icon_512_path,
+        ]);
+    }
+
+    public function form(Form $form): Form
+    {
+        $merchantId = MerchantContext::id() ?: 0;
+
+        return $form
+            ->schema([
+                Forms\Components\Section::make('App Identity')
+                    ->schema([
+                        Forms\Components\TextInput::make('app_name')
+                            ->required()
+                            ->maxLength(64),
+
+                        Forms\Components\TextInput::make('app_short_name')
+                            ->required()
+                            ->maxLength(20),
+
+                        Forms\Components\TextInput::make('theme_color')
+                            ->helperText('Contoh: #111827')
+                            ->required()
+                            ->maxLength(20),
+
+                        Forms\Components\TextInput::make('background_color')
+                            ->helperText('Contoh: #ffffff')
+                            ->required()
+                            ->maxLength(20),
+                    ])->columns(2),
+
+                Forms\Components\Section::make('Brand Assets')
+                    ->schema([
+                        Forms\Components\FileUpload::make('logo_path')
+                            ->label('Logo (optional)')
+                            ->disk('public')
+                            ->directory("merchants/{$merchantId}/pwa")
+                            ->image()
+                            ->imagePreviewHeight('120')
+                            ->maxSize(2048),
+
+                        Forms\Components\FileUpload::make('pwa_icon_192_path')
+                            ->label('PWA Icon 192x192 (PNG)')
+                            ->disk('public')
+                            ->directory("merchants/{$merchantId}/pwa")
+                            ->image()
+                            ->acceptedFileTypes(['image/png'])
+                            ->maxSize(1024)
+                            ->required(),
+
+                        Forms\Components\FileUpload::make('pwa_icon_512_path')
+                            ->label('PWA Icon 512x512 (PNG)')
+                            ->disk('public')
+                            ->directory("merchants/{$merchantId}/pwa")
+                            ->image()
+                            ->acceptedFileTypes(['image/png'])
+                            ->maxSize(2048)
+                            ->required(),
+                    ])->columns(2),
+            ])
+            ->statePath('data');
+    }
+
+    public function save(): void
+    {
+        abort_unless($this->merchant && $this->merchant->featureEnabled('pwa_branding'), 403);
+
+        $state = $this->form->getState();
+
+        $this->branding->app_name = $state['app_name'];
+        $this->branding->app_short_name = $state['app_short_name'];
+        $this->branding->theme_color = $state['theme_color'];
+        $this->branding->background_color = $state['background_color'];
+        $this->branding->logo_path = $state['logo_path'] ?? null;
+        $this->branding->pwa_icon_192_path = $state['pwa_icon_192_path'] ?? null;
+        $this->branding->pwa_icon_512_path = $state['pwa_icon_512_path'] ?? null;
+
+        // bump version agar manifest refresh
+        $this->branding->updated_version = (int) ($this->branding->updated_version ?? 1) + 1;
+
+        $this->branding->save();
+
+        Notification::make()
+            ->title('Branding updated')
+            ->success()
+            ->send();
+    }
+
+    protected function getHeaderActions(): array
+    {
+        return [];
+    }
+}
